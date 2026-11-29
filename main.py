@@ -22,12 +22,61 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 async def on_ready():
     print(f"{bot.user} olarak giris yapildi")
 
-# --- Ticket sistemi (kalici View: bot yeniden baslasa da butonlar calisir) ---
+# --- Ticket sistemi v2 (fotoğraftaki gibi: tek buton -> kategori seçimi -> form) ---
+# Panel: "BİLET KATEGORİLERİ" embed + tek "Destek Talebi Oluştur" butonu.
+# Buton -> kategori seçim menüsü -> "Sorununuz" modalı (max 1000 karakter).
+# Gönderince seçilen kategoriye göre özel bilet kanalı açılır.
+# Not: discord.py 2.3.2'de modal içine seçim menüsü konulamadığı için
+# kategori seçimi ayrı bir seçim menüsü adımında yapılıyor (ekrandaki
+# "Bilet kategorisi" listesiyle aynı), ardından sorun formu açılıyor.
 
-TICKET_TURLERI = {
-    "moderasyon": {"etiket": "Moderasyon Bileti", "emoji": "🛡️", "prefix": "moderasyon-bilet"},
-    "genel": {"etiket": "Genel Bilet", "emoji": "🎫", "prefix": "genel-bilet"},
+TICKET_KATEGORILERI = {
+    "yonetim": {
+        "etiket": "Yönetim Bileti",
+        "emoji": "🏴",
+        "prefix": "yonetim-bilet",
+        "aciklama": "Ciddi ve üst yönetim gerektiren önemli konular için bu kategoriyi seçiniz.",
+    },
+    "gamepass": {
+        "etiket": "Gamepass Bileti",
+        "emoji": "🟧",
+        "prefix": "gamepass-bilet",
+        "aciklama": "Robux ile alınan rütbe/gamepass sorunları için bu kategoriyi seçiniz.",
+    },
+    "general": {
+        "etiket": "General Bileti",
+        "emoji": "🚩",
+        "prefix": "general-bilet",
+        "aciklama": "Oyun içi sorunlar, kural ihlalleri ve genel destek için seçiniz",
+    },
+    "moderator": {
+        "etiket": "Moderatör Bileti",
+        "emoji": "🔵",
+        "prefix": "moderator-bilet",
+        "aciklama": "Discord içi sorunlar, kural ihlalleri ve moderasyon desteği için seçiniz.",
+    },
+    "nizam": {
+        "etiket": "Nizam Bileti",
+        "emoji": "♦️",
+        "prefix": "nizam-bilet",
+        "aciklama": "Ceza şikayetleri veya sorunlar ile ilgili açabilirsiniz.",
+    },
+    "transfer": {
+        "etiket": "Transfer Bileti",
+        "emoji": "🎟️",
+        "prefix": "transfer-bilet",
+        "aciklama": "Transfer olmak için bu bilet kategorisini seçiniz.",
+    },
 }
+
+PANEL_ACIKLAMA = (
+    "🏴 **Yönetim Bileti** - Ciddi ve üst yönetim gerektiren önemli konular için bu kategoriyi seçiniz.\n"
+    "🟧 **Gamepass Bileti** - Robux ile alınan rütbe/gamepass sorunları için bu kategoriyi seçiniz.\n"
+    "🚩 **General Bileti** - Oyun içi sorunlar, kural ihlalleri ve genel destek için seçiniz\n"
+    "🔵 **Moderatör Bileti** - Discord içi sorunlar, kural ihlalleri ve moderasyon desteği için seçiniz.\n"
+    "♦️ **Nizam Bileti** - Ceza şikayetleri veya sorunlar ile ilgili açabilirsiniz.\n"
+    "🎟️ **Transfer Bileti** - Transfer olmak için bu bilet kategorisini seçiniz."
+)
 
 
 def _yetkili_roller(guild):
@@ -37,6 +86,58 @@ def _yetkili_roller(guild):
         if rol.permissions.administrator or rol.permissions.manage_channels:
             roller.append(rol)
     return roller
+
+
+async def _acik_bilet(guild, kullanici_id):
+    """Aynı kişinin açık bileti varsa kanalını döndür, yoksa None."""
+    for kanal in guild.text_channels:
+        if kanal.topic and kanal.topic.startswith(f"ticket:{kullanici_id}|"):
+            return kanal
+    return None
+
+
+async def _bilet_kanali_ac(interaction: discord.Interaction, kategori_key: str, sorun: str):
+    """Seçilen kategoriye göre özel bilet kanalı açar, ilk mesajı atar."""
+    guild = interaction.guild
+    bilgi = TICKET_KATEGORILERI[kategori_key]
+
+    mevcut = await _acik_bilet(guild, interaction.user.id)
+    if mevcut is not None:
+        return None, mevcut
+
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        interaction.user: discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, read_message_history=True),
+        guild.me: discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, manage_channels=True),
+    }
+    for rol in _yetkili_roller(guild):
+        overwrites[rol] = discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, read_message_history=True)
+
+    # Bilet kanallarini DESTEK KANALLARI kategorisine koy (TEAF kopyasinda var)
+    kategori = discord.utils.find(
+        lambda c: "DESTEK" in c.name.upper(), guild.categories)
+
+    kanal = await guild.create_text_channel(
+        name=f"{bilgi['prefix']}-{interaction.user.name}",
+        category=kategori,
+        topic=f"ticket:{interaction.user.id}|{kategori_key}",
+        overwrites=overwrites,
+        reason=f"{bilgi['etiket']} acildi ({interaction.user})",
+    )
+    embed = discord.Embed(
+        title=f"{bilgi['emoji']} {bilgi['etiket']}",
+        description=f"{interaction.user.mention} biletin acildi.\n\n"
+                    f"**Bilet kategorisi:** {bilgi['etiket']}\n"
+                    f"**Sorununuz:** {sorun}\n\n"
+                    "Yetkili ekibi en kisa surede bakacak. "
+                    "Isin bitince asagidaki **Bileti Kapat** butonuna bas, kanal silinir.",
+        color=discord.Color.green(),
+    )
+    await kanal.send(embed=embed, view=TicketCloseView())
+    return kanal, None
 
 
 class TicketCloseView(discord.ui.View):
@@ -70,45 +171,29 @@ class TicketCloseView(discord.ui.View):
             pass
 
 
-class TicketPanelView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
+class TicketFormModal(discord.ui.Modal):
+    """Kategori seçildikten sonra açılan sorun formu."""
 
-    async def _bilet_ac(self, interaction: discord.Interaction, tur: str):
+    def __init__(self, kategori_key: str):
+        bilgi = TICKET_KATEGORILERI[kategori_key]
+        super().__init__(title="Destek Talebi Oluştur")
+        self.kategori_key = kategori_key
+        self.sorun = discord.ui.TextInput(
+            label="Sorununuz",
+            style=discord.TextStyle.paragraph,
+            placeholder="Sorununuzu yazin...",
+            required=True,
+            max_length=1000,
+        )
+        self.add_item(self.sorun)
+
+    async def on_submit(self, interaction: discord.Interaction):
         if interaction.guild is None:
-            await interaction.response.send_message("Bu buton sadece sunucuda calisir.", ephemeral=True)
+            await interaction.response.send_message("Bu form sadece sunucuda calisir.", ephemeral=True)
             return
-        bilgi = TICKET_TURLERI[tur]
-        # Ayni kisinin acik bileti var mi? (kanal konusu: ticket:<kullanici_id>|<tur>)
-        for kanal in interaction.guild.text_channels:
-            if kanal.topic and kanal.topic.startswith(f"ticket:{interaction.user.id}|"):
-                await interaction.response.send_message(
-                    f"Zaten acik bir biletin var: {kanal.mention}", ephemeral=True)
-                return
-
-        overwrites = {
-            interaction.guild.default_role: discord.PermissionOverwrite(view_channel=False),
-            interaction.user: discord.PermissionOverwrite(
-                view_channel=True, send_messages=True, read_message_history=True),
-            interaction.guild.me: discord.PermissionOverwrite(
-                view_channel=True, send_messages=True, manage_channels=True),
-        }
-        for rol in _yetkili_roller(interaction.guild):
-            overwrites[rol] = discord.PermissionOverwrite(
-                view_channel=True, send_messages=True, read_message_history=True)
-
-        # Bilet kanallarini DESTEK kategorisine koy (TEAF kopyasinda var)
-        kategori = discord.utils.find(
-            lambda c: "DESTEK" in c.name.upper(), interaction.guild.categories)
-
         try:
-            kanal = await interaction.guild.create_text_channel(
-                name=f"{bilgi['prefix']}-{interaction.user.name}",
-                category=kategori,
-                topic=f"ticket:{interaction.user.id}|{tur}",
-                overwrites=overwrites,
-                reason=f"{bilgi['etiket']} acildi ({interaction.user})",
-            )
+            kanal, mevcut = await _bilet_kanali_ac(
+                interaction, self.kategori_key, self.sorun.value)
         except discord.Forbidden:
             await interaction.response.send_message(
                 "Kanal olusturamadim, botun Kanallari Yonet izni yok.", ephemeral=True)
@@ -116,27 +201,63 @@ class TicketPanelView(discord.ui.View):
         except discord.HTTPException as e:
             await interaction.response.send_message(f"Kanal olusturulamadi: {e}", ephemeral=True)
             return
-
-        embed = discord.Embed(
-            title=f"{bilgi['emoji']} {bilgi['etiket']}",
-            description=f"{interaction.user.mention} biletin acildi.\n"
-                        "Sorununu buraya yaz, yetkili ekibi en kisa surede bakacak.\n"
-                        "Isin bitince asagidaki **Bileti Kapat** butonuna bas, kanal silinir.",
-            color=discord.Color.green(),
-        )
-        await kanal.send(embed=embed, view=TicketCloseView())
+        if mevcut is not None:
+            await interaction.response.send_message(
+                f"Zaten acik bir biletin var: {mevcut.mention}", ephemeral=True)
+            return
         await interaction.response.send_message(
             f"Biletin acildi: {kanal.mention}", ephemeral=True)
 
-    @discord.ui.button(label="Moderasyon Bileti", emoji="🛡️", style=discord.ButtonStyle.primary,
-                       custom_id="ticket:moderasyon")
-    async def moderasyon(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._bilet_ac(interaction, "moderasyon")
 
-    @discord.ui.button(label="Genel Bilet", emoji="🎫", style=discord.ButtonStyle.secondary,
-                       custom_id="ticket:genel")
-    async def genel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._bilet_ac(interaction, "genel")
+class TicketCategoryView(discord.ui.View):
+    """'Destek Talebi Oluştur' butonundan sonra açılan kategori seçim menüsü."""
+
+    def __init__(self):
+        super().__init__(timeout=180)
+        secim = discord.ui.Select(
+            custom_id="ticket:kategori-sec",
+            placeholder="Seçim yap",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(
+                    label=bilgi["etiket"],
+                    value=key,
+                    description=bilgi["aciklama"],
+                    emoji=bilgi["emoji"],
+                )
+                for key, bilgi in TICKET_KATEGORILERI.items()
+            ],
+        )
+        secim.callback = self._kategori_secildi
+        self.add_item(secim)
+
+    async def _kategori_secildi(self, interaction: discord.Interaction):
+        secilen = interaction.data["values"][0]
+        await interaction.response.send_modal(TicketFormModal(secilen))
+
+
+class TicketPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Destek Talebi Oluştur", emoji="🎟️",
+                       style=discord.ButtonStyle.primary,
+                       custom_id="ticket:olustur")
+    async def olustur(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.guild is None:
+            await interaction.response.send_message("Bu buton sadece sunucuda calisir.", ephemeral=True)
+            return
+        mevcut = await _acik_bilet(interaction.guild, interaction.user.id)
+        if mevcut is not None:
+            await interaction.response.send_message(
+                f"Zaten acik bir biletin var: {mevcut.mention}", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            "Bilet kategorisini seç:",
+            view=TicketCategoryView(),
+            ephemeral=True,
+        )
 
 
 @bot.event
@@ -157,11 +278,8 @@ async def ticketpanel(ctx):
         await ctx.send("Bu komut sadece sunucuda kullanilir.")
         return
     embed = discord.Embed(
-        title="🎫 Destek Sistemi",
-        description="Yardim mi lazim? Asagidaki butonlardan birine bas, "
-                    "sana ozel bir bilet kanali acilsin.\n\n"
-                    "🛡️ **Moderasyon Bileti** - sikayet, kural ihlali, ceza itirazi\n"
-                    "🎫 **Genel Bilet** - diger her sey, soru ve destek",
+        title="BİLET KATEGORİLERİ",
+        description=PANEL_ACIKLAMA,
         color=discord.Color.blurple(),
     )
     await ctx.send(embed=embed, view=TicketPanelView())
@@ -230,7 +348,7 @@ async def kur(ctx, kaynak_sunucu_id: int = None):
             await ctx.send("Kaynak sunucu bulunamadi. ID'yi kontrol et.")
             return
         except discord.Forbidden:
-            await ctx.send("Bot kaynak sunucuda uye degil, o sunucuyu okuyamiyor. Once botu kaynak sunucuya ekle.")
+            await ctx.send("Bot kaynak sunucuda uye degil, o sunucuyu okuyamaz. Once botu kaynak sunucuya ekle.")
             return
         except discord.HTTPException as e:
             await ctx.send(f"Kaynak sunucu okunamadi: {e}")
