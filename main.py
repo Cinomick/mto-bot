@@ -173,59 +173,43 @@ async def _bilet_kanali_ac(interaction: discord.Interaction, kategori_key: str, 
     return kanal, None
 
 
+async def _bilet_sahiplen(kanal, yetkili):
+    """Bilet kanalina acan disinda ilk mesaj yazan yetkili otomatik sahip olur.
+
+    Sadece sahip henuz yoksa calisir, topic'e sahip id yazar, kanalda
+    duyuru atar ve biletin ilk mesajindaki embed'de "Bakan" alanini gunceller.
+    """
+    acan_id, kategori, sahip_id = await _ticket_bilgi(kanal)
+    if acan_id is None or sahip_id is not None:
+        return False
+    if yetkili.id == acan_id or not _sahip_yetkili(yetkili):
+        return False
+    yeni_konu = f"ticket:{acan_id}|{kategori}|sahip:{yetkili.id}"
+    try:
+        await kanal.edit(topic=yeni_konu, reason=f"Bilet sahiplenildi ({yetkili})")
+    except discord.HTTPException:
+        pass
+    # Biletin ilk mesajindaki embed'de "Bakan" alanini guncelle
+    try:
+        async for mesaj in kanal.history(limit=50, oldest_first=True):
+            if mesaj.author.id == kanal.guild.me.id and mesaj.embeds:
+                embed = mesaj.embeds[0]
+                if embed.fields:
+                    embed.set_field_at(0, name="👤 Bakan", value=yetkili.mention, inline=False)
+                else:
+                    embed.add_field(name="👤 Bakan", value=yetkili.mention, inline=False)
+                await mesaj.edit(embed=embed, view=TicketCloseView())
+                break
+    except discord.HTTPException:
+        pass
+    await kanal.send(
+        f"✅ Bu bilet {yetkili.mention} tarafından alındı / bakılıyor.")
+    return True
+
+
 class TicketCloseView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
-
-    @discord.ui.button(label="Bileti Al", emoji="✋", style=discord.ButtonStyle.success,
-                       custom_id="ticket:al")
-    async def al(self, interaction: discord.Interaction, button: discord.ui.Button):
-        kanal = interaction.channel
-        if not isinstance(kanal, discord.TextChannel):
-            await interaction.response.send_message("Bu buton sadece bilet kanalinda calisir.", ephemeral=True)
-            return
-        acan_id, kategori, sahip_id = await _ticket_bilgi(kanal)
-        if acan_id is None:
-            await interaction.response.send_message("Bu kanal bir bilet kanali degil.", ephemeral=True)
-            return
-        # Bileti acan kisi kendisi sahiplenemez, ilk yazan yetkili alsin
-        if interaction.user.id == acan_id:
-            await interaction.response.send_message(
-                "Bileti sen actigin icin sahiplenemezsin, yetkili birinin almasi lazim.",
-                ephemeral=True)
-            return
-        if not _sahip_yetkili(interaction.user):
-            await interaction.response.send_message(
-                "Bileti sadece yetkili alabilir.", ephemeral=True)
-            return
-        if sahip_id is not None:
-            if sahip_id == interaction.user.id:
-                await interaction.response.send_message(
-                    "Bu bilete zaten sen bakiyorsun.", ephemeral=True)
-            else:
-                sahip = kanal.guild.get_member(sahip_id)
-                isim = sahip.mention if sahip else f"<@{sahip_id}>"
-                await interaction.response.send_message(
-                    f"Bu bilete zaten {isim} bakiyor.", ephemeral=True)
-            return
-        # Sahiplen: topic'e sahip id yaz, ilk mesajin embed'ini guncelle
-        yeni_konu = f"ticket:{acan_id}|{kategori}|sahip:{interaction.user.id}"
-        try:
-            await kanal.edit(topic=yeni_konu, reason=f"Bilet sahiplenildi ({interaction.user})")
-        except discord.HTTPException:
-            pass
-        embed = interaction.message.embeds[0] if interaction.message.embeds else None
-        if embed is not None:
-            if embed.fields:
-                embed.set_field_at(0, name="👤 Bakan", value=interaction.user.mention, inline=False)
-            else:
-                embed.add_field(name="👤 Bakan", value=interaction.user.mention, inline=False)
-            await interaction.response.edit_message(embed=embed, view=self)
-        else:
-            await interaction.response.send_message(
-                f"{interaction.user.mention} bu bileti aldi.", ephemeral=True)
-        await kanal.send(
-            f"✅ Bu bilet {interaction.user.mention} tarafından alındı / bakılıyor.")
 
     @discord.ui.button(label="Bileti Kapat", emoji="🔒", style=discord.ButtonStyle.danger,
                        custom_id="ticket:kapat")
@@ -709,6 +693,9 @@ async def on_message(message):
     if message.content.startswith("!"):
         await bot.process_commands(message)
         return
+    # Bilet kanali: acan disinda ilk mesaj yazan yetkili otomatik sahip olur
+    if isinstance(message.channel, discord.TextChannel) and (message.channel.topic or "").startswith("ticket:"):
+        await _bilet_sahiplen(message.channel, message.author)
     if kanal_adi == "kelime-türetmece":
         await _kelime_oyna(message)
     elif kanal_adi == "sayı-saymaca":
