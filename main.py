@@ -1,5 +1,5 @@
 import asyncio
-import os, threading
+import os, random, re, threading, time
 import discord
 from discord.ext import commands
 from flask import Flask
@@ -469,5 +469,273 @@ async def kur_error(ctx, error):
         await ctx.send("Sunucu ID'si sayi olmali. Ornek: `!kur 123456789012345678`")
     else:
         await ctx.send(f"Bir hata oldu: {error}")
+
+# --- Oyun kanallari (OYUN KANALLARI kategorisi) ---
+# Kanallar isimle taninir, baska kanallardaki sohbet etkilenmez:
+#   kelime-türetmece, sayı-saymaca, sayı-tahmin, boom
+# Oyun durumu sadece bellekte tutulur (bot yeniden baslayinca sifirlanir).
+
+def _tr_lower(s: str) -> str:
+    return s.replace("İ", "i").replace("I", "ı").lower()
+
+_TURKCE_HARF = re.compile(r"^[a-zçğıöşü]+$")
+
+# kelime-türetmece: {"son_kelime": str, "kullanilan": set, "son_zaman": float, "skor": {user_id: int}}
+_kelime = {"son_kelime": None, "kullanilan": set(), "son_zaman": 0.0, "skor": {}}
+# sayı-saymaca: {"sonraki": int, "son_kisi": int|None, "skor": {}}
+_sayma = {"sonraki": 1, "son_kisi": None, "skor": {}}
+# sayı-tahmin: {"aktif": bool, "hedef": int, "deneme": int, "skor": {}, "baslatan": int|None}
+_tahmin = {"aktif": False, "hedef": None, "deneme": 0, "skor": {}, "baslatan": None}
+# boom: {"sonraki": int, "son_kisi": int|None, "skor": {}}
+_boom = {"sonraki": 1, "son_kisi": None, "skor": {}}
+
+KELIME_SURE_SN = 90  # son dogru kelimeden bu kadar sure gecerse zincir sifirlanir
+
+
+def _skor_ekle(skor, user_id):
+    skor[user_id] = skor.get(user_id, 0) + 1
+
+
+def _skor_tablosu(ctx, skor, baslik):
+    if not skor:
+        return None
+    sirali = sorted(skor.items(), key=lambda kv: kv[1], reverse=True)[:5]
+    satirlar = []
+    for i, (uid, puan) in enumerate(sirali, 1):
+        uye = ctx.guild.get_member(uid) if ctx.guild else None
+        isim = uye.display_name if uye else f"<@{uid}>"
+        satirlar.append(f"{i}. {isim} - {puan} puan")
+    return discord.Embed(title=baslik, description="\n".join(satirlar), color=discord.Color.gold())
+
+
+async def _kelime_oyna(message):
+    icerik = _tr_lower(message.content.strip())
+    simdi = time.time()
+    # 90 sn sessizlik: zincir koptu, sifirla
+    if _kelime["son_kelime"] and simdi - _kelime["son_zaman"] > KELIME_SURE_SN:
+        _kelime["son_kelime"] = None
+        _kelime["kullanilan"] = set()
+        await message.channel.send(
+            "⏰ Süre doldu, zincir koptu! Yeni bir kelimeyle baştan başlayın.")
+    if len(icerik) < 2 or not _TURKCE_HARF.match(icerik):
+        await message.channel.send(
+            f"{message.author.mention} geçerli bir kelime yaz (en az 2 harf, sadece harf).")
+        return
+    if _kelime["son_kelime"]:
+        beklenen = _kelime["son_kelime"][-1]
+        if icerik[0] != beklenen:
+            await message.channel.send(
+                f"{message.author.mention} yanlış! Kelime **{beklenen}** harfiyle başlamalıydı "
+                f"(son kelime: **{_kelime['son_kelime']}**).")
+            return
+        if icerik in _kelime["kullanilan"]:
+            await message.channel.send(
+                f"{message.author.mention} **{icerik}** zaten kullanıldı, başka kelime bul!")
+            return
+    _kelime["son_kelime"] = icerik
+    _kelime["kullanilan"].add(icerik)
+    _kelime["son_zaman"] = simdi
+    _skor_ekle(_kelime["skor"], message.author.id)
+    await message.channel.send(
+        f"✅ **{icerik}** kabul edildi! Sıradaki kelime **{icerik[-1]}** harfiyle başlamalı. "
+        f"{message.author.mention} puanı: {_kelime['skor'][message.author.id]}")
+
+
+async def _sayma_oyna(message):
+    icerik = message.content.strip()
+    if not re.fullmatch(r"-?\d+", icerik):
+        return  # sayi olmayan sohbeti yoksay
+    sayi = int(icerik)
+    if message.author.id == _sayma["son_kisi"]:
+        await message.channel.send(
+            f"{message.author.mention} üst üste sayamazsın, sıradaki kişi saysın!")
+        return
+    if sayi != _sayma["sonraki"]:
+        await message.channel.send(
+            f"{message.author.mention} yanlış! Sıradaki sayı **{_sayma['sonraki']}** olmalıydı, "
+            f"aynı sayıdan devam edin.")
+        return
+    _sayma["sonraki"] += 1
+    _sayma["son_kisi"] = message.author.id
+    _skor_ekle(_sayma["skor"], message.author.id)
+    if _sayma["sonraki"] % 50 == 1:
+        await message.channel.send(f"🎉 **{sayi}**! {sayi} sayısına ulaşıldı, devam!")
+
+
+def _boom_beklenen(sayi):
+    return "boom" if sayi % 7 == 0 or "7" in str(sayi) else str(sayi)
+
+
+async def _boom_oyna(message):
+    icerik = _tr_lower(message.content.strip())
+    if message.author.id == _boom["son_kisi"]:
+        await message.channel.send(
+            f"{message.author.mention} üst üste yazamazsın, sıradaki kişi yazsın!")
+        return
+    beklenen = _boom_beklenen(_boom["sonraki"])
+    if icerik != beklenen:
+        dogru = f"**BOOM**" if beklenen == "boom" else f"**{beklenen}**"
+        await message.channel.send(
+            f"{message.author.mention} yanlış! {_boom['sonraki']} için {dogru} yazılmalıydı. "
+            "💥 BOOM! Baştan başlıyoruz, sıradaki sayı **1**.")
+        _boom["sonraki"] = 1
+        _boom["son_kisi"] = None
+        return
+    _boom["sonraki"] += 1
+    _boom["son_kisi"] = message.author.id
+    _skor_ekle(_boom["skor"], message.author.id)
+
+
+async def _tahmin_oyna(message):
+    icerik = message.content.strip()
+    if not re.fullmatch(r"-?\d+", icerik):
+        return
+    if not _tahmin["aktif"]:
+        await message.channel.send(
+            "Şu an aktif bir tahmin oyunu yok. Başlatmak için `!tahmin-baslat` yaz.")
+        return
+    sayi = int(icerik)
+    if not 1 <= sayi <= 100:
+        await message.channel.send(f"{message.author.mention} 1 ile 100 arasında bir sayı tahmin et.")
+        return
+    _tahmin["deneme"] += 1
+    hedef = _tahmin["hedef"]
+    if sayi == hedef:
+        _skor_ekle(_tahmin["skor"], message.author.id)
+        await message.channel.send(
+            f"🎉 **{message.author.mention} doğru bildi!** Sayı **{hedef}** idi, "
+            f"{_tahmin['deneme']} denemede bulundu. Yeni oyun için `!tahmin-baslat` yaz.")
+        _tahmin["aktif"] = False
+        _tahmin["hedef"] = None
+        _tahmin["deneme"] = 0
+        return
+    fark = abs(sayi - hedef)
+    if fark <= 5:
+        ipucu = "🔥 Çok sıcak!"
+    elif fark <= 10:
+        ipucu = "🌡️ Sıcak!"
+    elif fark <= 20:
+        ipucu = "🙂 Ilık."
+    else:
+        ipucu = "🥶 Soğuk."
+    yon = "yukarı" if sayi < hedef else "aşağı"
+    await message.channel.send(f"{ipucu} Daha **{yon}** dene. ({sayi})")
+
+
+@bot.event
+async def on_message(message):
+    if message.author.bot or message.guild is None:
+        await bot.process_commands(message)
+        return
+    kanal_adi = message.channel.name or ""
+    # Komutlar oyun mantigina girmeden islenir
+    if message.content.startswith("!"):
+        await bot.process_commands(message)
+        return
+    if kanal_adi == "kelime-türetmece":
+        await _kelime_oyna(message)
+    elif kanal_adi == "sayı-saymaca":
+        await _sayma_oyna(message)
+    elif kanal_adi == "sayı-tahmin":
+        await _tahmin_oyna(message)
+    elif kanal_adi == "boom":
+        await _boom_oyna(message)
+    await bot.process_commands(message)
+
+
+@bot.command(name="oyunlar")
+async def oyunlar(ctx):
+    """Oyun kanallarinin kurallarini gosterir."""
+    embed = discord.Embed(
+        title="🎮 Oyun Kanalları",
+        description=(
+            "**kelime-türetmece:** Son harfle kelime zinciri kur. Kelime, önceki kelimenin "
+            "son harfiyle başlamalı, tekrar edemez. 90 saniye içinde kelime gelmezse zincir kopar. "
+            "Doğru kelime +1 puan.\n"
+            "**sayı-saymaca:** Sırayla sayı say (1, 2, 3...). Yanlış sayı yazma, üst üste sayma. "
+            "Doğru sayı +1 puan.\n"
+            "**sayı-tahmin:** `!tahmin-baslat` ile bot 1-100 arası sayı tutar. Sayı yaz, "
+            "sıcak/soğuk ipucu al. Bilen kazanır.\n"
+            "**boom:** Sırayla sayı yaz, ama 7'nin katı veya 7 içeren sayıda sayı yerine **BOOM** yaz. "
+            "Yanlış yazan zinciri bozar, 1'den başlanır. Doğru yazan +1 puan."
+        ),
+        color=discord.Color.blurple(),
+    )
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="oyun-skor")
+async def oyun_skor(ctx):
+    """Bulunulan kanalın oyun skor tablosunu gösterir."""
+    kanal_adi = ctx.channel.name or ""
+    harita = {
+        "kelime-türetmece": (_kelime["skor"], "🔤 Kelime Türetmece Skorları"),
+        "sayı-saymaca": (_sayma["skor"], "🔢 Sayı Saymaca Skorları"),
+        "sayı-tahmin": (_tahmin["skor"], "🎯 Sayı Tahmin Skorları"),
+        "boom": (_boom["skor"], "💥 BOOM Skorları"),
+    }
+    if kanal_adi not in harita:
+        await ctx.send("Bu komut sadece oyun kanallarında çalışır. Kurallar için `!oyunlar` yaz.")
+        return
+    skor, baslik = harita[kanal_adi]
+    embed = _skor_tablosu(ctx, skor, baslik)
+    if embed is None:
+        await ctx.send("Henüz skor yok, oyuna başla!")
+    else:
+        await ctx.send(embed=embed)
+
+
+@bot.command(name="tahmin-baslat")
+async def tahmin_baslat(ctx):
+    """sayı-tahmin kanalında yeni oyun başlatır (1-100 arası sayı tutar)."""
+    if ctx.channel.name != "sayı-tahmin":
+        await ctx.send("Bu komut sadece #sayı-tahmin kanalında çalışır.")
+        return
+    if _tahmin["aktif"]:
+        await ctx.send("Zaten devam eden bir oyun var, önce onu bitir!")
+        return
+    _tahmin["aktif"] = True
+    _tahmin["hedef"] = random.randint(1, 100)
+    _tahmin["deneme"] = 0
+    _tahmin["baslatan"] = ctx.author.id
+    await ctx.send("🎯 1 ile 100 arasında bir sayı tuttum! Tahminleri yazın, sıcak/soğuk ipucu veririm.")
+
+
+@bot.command(name="tahmin-bitir")
+@commands.has_permissions(administrator=True)
+async def tahmin_bitir(ctx):
+    if not _tahmin["aktif"]:
+        await ctx.send("Zaten aktif bir oyun yok.")
+        return
+    hedef = _tahmin["hedef"]
+    _tahmin["aktif"] = False
+    _tahmin["hedef"] = None
+    await ctx.send(f"Oyun bitirildi. Tutulan sayı **{hedef}** idi.")
+
+
+@bot.command(name="kelime-sifirla")
+@commands.has_permissions(administrator=True)
+async def kelime_sifirla(ctx):
+    _kelime["son_kelime"] = None
+    _kelime["kullanilan"] = set()
+    _kelime["son_zaman"] = 0.0
+    await ctx.send("🔤 Kelime zinciri sıfırlandı, yeni kelimeyle başlayabilirsiniz.")
+
+
+@bot.command(name="sayma-sifirla")
+@commands.has_permissions(administrator=True)
+async def sayma_sifirla(ctx):
+    _sayma["sonraki"] = 1
+    _sayma["son_kisi"] = None
+    await ctx.send("🔢 Sayı saymaca sıfırlandı, 1'den başlayın.")
+
+
+@bot.command(name="boom-sifirla")
+@commands.has_permissions(administrator=True)
+async def boom_sifirla(ctx):
+    _boom["sonraki"] = 1
+    _boom["son_kisi"] = None
+    await ctx.send("💥 BOOM sıfırlandı, 1'den başlayın.")
+
 
 bot.run(os.environ["DISCORD_TOKEN"])
