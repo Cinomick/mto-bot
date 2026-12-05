@@ -16,6 +16,7 @@ threading.Thread(target=run_web, daemon=True).start()
 
 intents = discord.Intents.default()
 intents.message_content = True
+intents.members = True  # karsilama / veda ve seviye icin uye olaylari gerekir
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 @bot.event
@@ -326,6 +327,7 @@ async def setup_hook():
     # Kalici butonlar: bot yeniden baslasa bile eski paneller calisir
     bot.add_view(TicketPanelView())
     bot.add_view(TicketCloseView())
+    bot.add_view(RolPanelView())
 
 
 @bot.command(name="ticketpanel", aliases=["ticketkur", "biletpanel"])
@@ -693,6 +695,11 @@ async def on_message(message):
     if message.content.startswith("!"):
         await bot.process_commands(message)
         return
+    # Otomoderasyon: kufur / reklam-link kontrolu (yetkililer ve botlar muaf)
+    if await _otomod_kontrol(message):
+        return
+    # Seviye: XP kazan
+    await _xp_kazan(message)
     # Bilet kanali: acan disinda ilk mesaj yazan yetkili otomatik sahip olur
     if isinstance(message.channel, discord.TextChannel) and (message.channel.topic or "").startswith("ticket:"):
         await _bilet_sahiplen(message.channel, message.author)
@@ -800,6 +807,462 @@ async def boom_sifirla(ctx):
     _boom["sonraki"] = 1
     _boom["son_kisi"] = None
     await ctx.send("💥 BOOM sıfırlandı, 1'den başlayın.")
+
+
+# --- Erensi tarzi ozellikler (sadece bellek ici depolama) ---
+# Moderasyon, otomoderasyon, karsilama, seviye sistemi, emoji rol, !yardim.
+# Tum durumlar bellekte tutulur, bot yeniden baslayinca sifirlanir.
+
+import datetime as _dt
+
+# Sunucu ayarlari: varsayilan acik
+_otomod_acik = {}      # guild_id -> bool (varsayilan True)
+_karsilama_acik = {}   # guild_id -> bool (varsayilan True)
+_uyarilar = {}         # guild_id -> {user_id: [sebep, ...]}
+_xp = {}               # (guild_id, user_id) -> xp
+_xp_son = {}           # (guild_id, user_id) -> son XP zamani (epoch)
+
+KUFUR_LISTESI = [
+    "amk", "aq", "orospu", "piç", "siktir", "sik", "yarrak",
+    "göt", "ananı", "salak", "aptal", "gerizekalı", "mal",
+]
+_LINK_PARCALARI = ("http://", "https://", "discord.gg", "discord.com/invite", "www.")
+
+SEVIYE_XP = 100  # her 100 XP = 1 seviye
+
+
+def _otomod_durum(guild_id):
+    return _otomod_acik.get(guild_id, True)
+
+
+def _karsilama_durum(guild_id):
+    return _karsilama_acik.get(guild_id, True)
+
+
+def _kufur_var(metin):
+    kucuk = _tr_lower(metin)
+    kelimeler = re.findall(r"[a-zçğıöşü]+", kucuk)
+    return any(k in KUFUR_LISTESI for k in kelimeler)
+
+
+def _link_var(metin):
+    kucuk = metin.lower()
+    return any(p in kucuk for p in _LINK_PARCALARI)
+
+
+async def _otomod_kontrol(message):
+    """Kufur/link varsa mesaji siler ve uyarir, True doner."""
+    if not _otomod_durum(message.guild.id):
+        return False
+    if message.author.guild_permissions.administrator or message.author.guild_permissions.manage_messages:
+        return False
+    kucuk = message.content
+    sebep = None
+    if _kufur_var(kucuk):
+        sebep = "küfür"
+    elif _link_var(kucuk):
+        sebep = "reklam/link"
+    if sebep is None:
+        return False
+    try:
+        await message.delete()
+    except discord.HTTPException:
+        pass
+    try:
+        await message.channel.send(
+            f"{message.author.mention} bu sunucuda {sebep} paylaşmak yasak, mesajın silindi.",
+            delete_after=5)
+    except discord.HTTPException:
+        pass
+    return True
+
+
+async def _xp_kazan(message):
+    anahtar = (message.guild.id, message.author.id)
+    simdi = time.time()
+    if simdi - _xp_son.get(anahtar, 0) < 60:
+        return
+    _xp_son[anahtar] = simdi
+    eski_xp = _xp.get(anahtar, 0)
+    eski_seviye = eski_xp // SEVIYE_XP
+    yeni_xp = eski_xp + random.randint(5, 15)
+    _xp[anahtar] = yeni_xp
+    yeni_seviye = yeni_xp // SEVIYE_XP
+    if yeni_seviye > eski_seviye:
+        try:
+            await message.channel.send(
+                f"🎉 {message.author.mention} **{yeni_seviye}. seviyeye** ulaştı! Tebrikler!")
+        except discord.HTTPException:
+            pass
+
+
+def _hosgeldin_kanali(guild):
+    kanal = discord.utils.get(guild.text_channels, name="genel")
+    if kanal is not None:
+        return kanal
+    for kanal in guild.text_channels:
+        if kanal.permissions_for(guild.me).send_messages:
+            return kanal
+    return None
+
+
+@bot.event
+async def on_member_join(member):
+    if not _karsilama_durum(member.guild.id):
+        return
+    kanal = _hosgeldin_kanali(member.guild)
+    if kanal is None:
+        return
+    try:
+        await kanal.send(
+            f"👋 {member.mention} sunucuya hoş geldin! "
+            f"Artık **{member.guild.member_count}** kişiyiz. İyi eğlenceler!")
+    except discord.HTTPException:
+        pass
+
+
+@bot.event
+async def on_member_remove(member):
+    if not _karsilama_durum(member.guild.id):
+        return
+    kanal = _hosgeldin_kanali(member.guild)
+    if kanal is None:
+        return
+    try:
+        await kanal.send(f"👋 **{member.display_name}** sunucudan ayrıldı, görüşmek üzere!")
+    except discord.HTTPException:
+        pass
+
+
+# --- Moderasyon komutlari ---
+
+@bot.command(name="temizle")
+@commands.has_permissions(manage_messages=True)
+async def temizle(ctx, sayi: int = 10):
+    """Son mesajlari siler. Kullanim: !temizle <sayi> (en fazla 100)"""
+    if ctx.guild is None:
+        await ctx.send("Bu komut sadece sunucuda kullanilir.")
+        return
+    sayi = max(1, min(sayi, 100))
+    try:
+        silinen = await ctx.channel.purge(limit=sayi + 1)
+        await ctx.send(f"🧹 {len(silinen) - 1} mesaj silindi.", delete_after=5)
+    except discord.Forbidden:
+        await ctx.send("Mesajlari silme iznim yok.")
+    except discord.HTTPException as e:
+        await ctx.send(f"Silinemedi: {e}")
+
+
+@bot.command(name="ban")
+@commands.has_permissions(ban_members=True)
+async def ban(ctx, uye: discord.Member, *, sebep: str = "Sebep belirtilmedi"):
+    """Uyeyi sunucudan yasaklar. Kullanim: !ban @uye [sebep]"""
+    if uye.id == ctx.author.id:
+        await ctx.send("Kendini banlayamazsın.")
+        return
+    if uye.id == ctx.guild.me.id:
+        await ctx.send("Kendimi banlayamam.")
+        return
+    if uye.top_role >= ctx.author.top_role and ctx.author.id != ctx.guild.owner_id:
+        await ctx.send("Bu üye senden üstte veya eşit rütbede, banlayamazsın.")
+        return
+    try:
+        await uye.ban(reason=f"{ctx.author}: {sebep}")
+        await ctx.send(f"🔨 {uye.mention} sunucudan yasaklandı. Sebep: {sebep}")
+    except discord.Forbidden:
+        await ctx.send("Bu üyeyi banlama iznim yok.")
+    except discord.HTTPException as e:
+        await ctx.send(f"Banlanamadi: {e}")
+
+
+@bot.command(name="kick")
+@commands.has_permissions(kick_members=True)
+async def kick(ctx, uye: discord.Member, *, sebep: str = "Sebep belirtilmedi"):
+    """Uyeyi sunucudan atar. Kullanim: !kick @uye [sebep]"""
+    if uye.id == ctx.author.id:
+        await ctx.send("Kendini atamazsın.")
+        return
+    if uye.id == ctx.guild.me.id:
+        await ctx.send("Kendimi atamam.")
+        return
+    if uye.top_role >= ctx.author.top_role and ctx.author.id != ctx.guild.owner_id:
+        await ctx.send("Bu üye senden üstte veya eşit rütbede, atamazsın.")
+        return
+    try:
+        await uye.kick(reason=f"{ctx.author}: {sebep}")
+        await ctx.send(f"👢 {uye.mention} sunucudan atıldı. Sebep: {sebep}")
+    except discord.Forbidden:
+        await ctx.send("Bu üyeyi atma iznim yok.")
+    except discord.HTTPException as e:
+        await ctx.send(f"Atilamadi: {e}")
+
+
+@bot.command(name="uyarı", aliases=["uyari"])
+@commands.has_permissions(manage_messages=True)
+async def uyari(ctx, uye: discord.Member, *, sebep: str = "Sebep belirtilmedi"):
+    """Uyeye uyari verir, sayisini bellekte tutar. Kullanim: !uyarı @uye [sebep]"""
+    if ctx.guild is None:
+        await ctx.send("Bu komut sadece sunucuda kullanilir.")
+        return
+    _uyarilar.setdefault(ctx.guild.id, {}).setdefault(uye.id, []).append(sebep)
+    sayi = len(_uyarilar[ctx.guild.id][uye.id])
+    await ctx.send(f"⚠️ {uye.mention} uyarıldı ({sayi}. uyarı). Sebep: {sebep}")
+    try:
+        await uye.send(f"⚠️ **{ctx.guild.name}** sunucusunda uyarıldın. Sebep: {sebep} (Toplam uyarı: {sayi})")
+    except discord.HTTPException:
+        pass
+
+
+@bot.command(name="uyarılar", aliases=["uyarilar"])
+@commands.has_permissions(manage_messages=True)
+async def uyarilar(ctx, uye: discord.Member):
+    """Uyenin uyarilarini gosterir. Kullanim: !uyarılar @uye"""
+    liste = _uyarilar.get(ctx.guild.id, {}).get(uye.id, [])
+    if not liste:
+        await ctx.send(f"{uye.mention} için kayıtlı uyarı yok.")
+        return
+    satirlar = "\n".join(f"{i}. {s}" for i, s in enumerate(liste, 1))
+    await ctx.send(f"⚠️ {uye.mention} uyarıları ({len(liste)}):\n{satirlar}")
+
+
+@bot.command(name="sustur")
+@commands.has_permissions(moderate_members=True)
+async def sustur(ctx, uye: discord.Member, dakika: int = 10):
+    """Uyeyi belirtilen dakika susturur (timeout). Kullanim: !sustur @uye [dakika]"""
+    if uye.id == ctx.author.id:
+        await ctx.send("Kendini susturamazsın.")
+        return
+    dakika = max(1, min(dakika, 60 * 24 * 28))
+    bitis = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(minutes=dakika)
+    try:
+        await uye.timeout(bitis, reason=f"{ctx.author} susturdu")
+        await ctx.send(f"🔇 {uye.mention} {dakika} dakika susturuldu.")
+    except discord.Forbidden:
+        await ctx.send("Bu üyeyi susturma iznim yok.")
+    except discord.HTTPException as e:
+        await ctx.send(f"Susturulamadi: {e}")
+
+
+@bot.command(name="sustur-kaldır", aliases=["sustur-kaldir", "susturkaldir"])
+@commands.has_permissions(moderate_members=True)
+async def sustur_kaldir(ctx, uye: discord.Member):
+    """Uyenin susturmasini kaldirir. Kullanim: !sustur-kaldır @uye"""
+    try:
+        await uye.timeout(None, reason=f"{ctx.author} susturmayi kaldirdi")
+        await ctx.send(f"🔊 {uye.mention} susturması kaldırıldı.")
+    except discord.Forbidden:
+        await ctx.send("Bu üyenin susturmasını kaldırma iznim yok.")
+    except discord.HTTPException as e:
+        await ctx.send(f"Kaldirilamadi: {e}")
+
+
+# --- Otomoderasyon yonetimi ---
+
+@bot.command(name="otomod")
+@commands.has_permissions(manage_messages=True)
+async def otomod(ctx, durum: str = None):
+    """Otomoderasyonu acar/kapatir. Kullanim: !otomod aç / !otomod kapat"""
+    if ctx.guild is None:
+        await ctx.send("Bu komut sadece sunucuda kullanilir.")
+        return
+    if durum is None:
+        await ctx.send(f"Otomod şu an **{'açık' if _otomod_durum(ctx.guild.id) else 'kapalı'}**. "
+                       "Kullanim: `!otomod aç` veya `!otomod kapat`")
+        return
+    durum = _tr_lower(durum)
+    if durum in ("aç", "ac", "on", "açık", "acik"):
+        _otomod_acik[ctx.guild.id] = True
+        await ctx.send("🛡️ Otomod **açıldı**. Küfür ve reklam/link mesajları silinecek.")
+    elif durum in ("kapat", "kapalı", "kapali", "off"):
+        _otomod_acik[ctx.guild.id] = False
+        await ctx.send("🛡️ Otomod **kapatıldı**.")
+    else:
+        await ctx.send("Kullanim: `!otomod aç` veya `!otomod kapat`")
+
+
+@bot.command(name="otomod-durum")
+@commands.has_permissions(manage_messages=True)
+async def otomod_durum(ctx):
+    """Otomod durumunu gosterir."""
+    if ctx.guild is None:
+        await ctx.send("Bu komut sadece sunucuda kullanilir.")
+        return
+    await ctx.send(f"🛡️ Otomod: **{'açık' if _otomod_durum(ctx.guild.id) else 'kapalı'}**\n"
+                   "Engellenenler: küfür ve reklam/link (http, discord.gg). "
+                   "Yetkililer ve botlar etkilenmez.")
+
+
+# --- Karsilama yonetimi ---
+
+@bot.command(name="karsilama", aliases=["karşılama"])
+@commands.has_permissions(manage_messages=True)
+async def karsilama(ctx, durum: str = None):
+    """Hos geldin / veda mesajlarini acar/kapatir. Kullanim: !karsilama aç / !karsilama kapat"""
+    if ctx.guild is None:
+        await ctx.send("Bu komut sadece sunucuda kullanilir.")
+        return
+    if durum is None:
+        await ctx.send(f"Karşılama şu an **{'açık' if _karsilama_durum(ctx.guild.id) else 'kapalı'}**. "
+                       "Kullanim: `!karsilama aç` veya `!karsilama kapat`")
+        return
+    durum = _tr_lower(durum)
+    if durum in ("aç", "ac", "on", "açık", "acik"):
+        _karsilama_acik[ctx.guild.id] = True
+        await ctx.send("👋 Karşılama mesajları **açıldı**. Yeni üye gelince #genel kanalına hoş geldin yazılacak.")
+    elif durum in ("kapat", "kapalı", "kapali", "off"):
+        _karsilama_acik[ctx.guild.id] = False
+        await ctx.send("👋 Karşılama mesajları **kapatıldı**.")
+    else:
+        await ctx.send("Kullanim: `!karsilama aç` veya `!karsilama kapat`")
+
+
+# --- Seviye sistemi ---
+
+@bot.command(name="seviye")
+async def seviye(ctx, uye: discord.Member = None):
+    """Seviyeni gosterir. Kullanim: !seviye [@uye]"""
+    if ctx.guild is None:
+        await ctx.send("Bu komut sadece sunucuda kullanilir.")
+        return
+    uye = uye or ctx.author
+    xp = _xp.get((ctx.guild.id, uye.id), 0)
+    seviye_no = xp // SEVIYE_XP
+    ilerleme = xp % SEVIYE_XP
+    await ctx.send(f"⭐ {uye.mention} — **{seviye_no}. seviye** ({xp} XP, "
+                   f"sonraki seviyeye {SEVIYE_XP - ilerleme} XP kaldı)")
+
+
+@bot.command(name="sıralama", aliases=["siralama", "top"])
+async def siralama(ctx):
+    """Sunucunun en cok XP'li 5 uyesini gosterir."""
+    if ctx.guild is None:
+        await ctx.send("Bu komut sadece sunucuda kullanilir.")
+        return
+    skor = [(uid, xp) for (gid, uid), xp in _xp.items() if gid == ctx.guild.id]
+    if not skor:
+        await ctx.send("Henüz kimse XP kazanmadı, sohbete katıl!")
+        return
+    skor.sort(key=lambda kv: kv[1], reverse=True)
+    satirlar = []
+    for i, (uid, xp) in enumerate(skor[:5], 1):
+        uye = ctx.guild.get_member(uid)
+        isim = uye.display_name if uye else f"<@{uid}>"
+        satirlar.append(f"{i}. {isim} - {xp // SEVIYE_XP}. seviye ({xp} XP)")
+    await ctx.send("🏆 **Seviye Sıralaması**\n" + "\n".join(satirlar))
+
+
+# --- Emoji rol (tepkiyle rol alma) ---
+
+ROL_PANELI = [
+    ("🎮", "Oyuncu"),
+    ("🎵", "Müzik"),
+    ("📢", "Duyuru"),
+]
+
+
+class RolPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        for emoji, rol_adi in ROL_PANELI:
+            buton = discord.ui.Button(
+                label=rol_adi, emoji=emoji, style=discord.ButtonStyle.secondary,
+                custom_id=f"rol:{rol_adi}")
+            buton.callback = self._rol_butonu
+            self.add_item(buton)
+
+    async def _rol_butonu(self, interaction: discord.Interaction):
+        rol_adi = interaction.data["custom_id"].split(":", 1)[1]
+        rol = discord.utils.get(interaction.guild.roles, name=rol_adi)
+        if rol is None:
+            await interaction.response.send_message(
+                f"⚠️ **{rol_adi}** rolü bu sunucuda yok, önce rolü oluştur.", ephemeral=True)
+            return
+        uye = interaction.user
+        try:
+            if rol in uye.roles:
+                await uye.remove_roles(rol, reason="Rol paneli")
+                await interaction.response.send_message(
+                    f"❌ **{rol_adi}** rolün alındı.", ephemeral=True)
+            else:
+                await uye.add_roles(rol, reason="Rol paneli")
+                await interaction.response.send_message(
+                    f"✅ **{rol_adi}** rolün verildi.", ephemeral=True)
+        except discord.Forbidden:
+            await interaction.response.send_message(
+                "Rol verme iznim yok, botun rolünü üstte tut.", ephemeral=True)
+
+
+@bot.command(name="rol-panel")
+@commands.has_permissions(manage_roles=True)
+async def rol_panel(ctx):
+    """Tepkiyle rol alma paneli olusturur. Kullanim: !rol-panel"""
+    if ctx.guild is None:
+        await ctx.send("Bu komut sadece sunucuda kullanilir.")
+        return
+    embed = discord.Embed(
+        title="🎭 Rol Al",
+        description="İstediğin rolün butonuna bas, rolün verilsin. Tekrar basarsan rolün alınır.\n\n" +
+                    "\n".join(f"{emoji} **{rol}**" for emoji, rol in ROL_PANELI),
+        color=discord.Color.blurple(),
+    )
+    await ctx.send(embed=embed, view=RolPanelView())
+
+
+# --- Yardim ---
+
+@bot.command(name="yardım", aliases=["yardim", "help-tr"])
+async def yardim(ctx):
+    """Tum komutlari kategorili listeler."""
+    embed = discord.Embed(title="📖 Duxbo Komutları", color=discord.Color.blurple())
+    embed.add_field(
+        name="🎟️ Bilet",
+        value="`!ticketpanel` - destek paneli kurar",
+        inline=False)
+    embed.add_field(
+        name="🎮 Oyun",
+        value="`!oyunlar` - oyun kuralları\n`!oyun-skor` - skor tablosu\n"
+              "`!tahmin-baslat` - sayı tahmin başlatır",
+        inline=False)
+    embed.add_field(
+        name="🛡️ Moderasyon",
+        value="`!temizle <sayı>` - mesaj siler\n`!ban @üye [sebep]`\n`!kick @üye [sebep]`\n"
+              "`!uyarı @üye [sebep]` - uyarı verir\n`!uyarılar @üye` - uyarıları gösterir\n"
+              "`!sustur @üye [dakika]` - susturur\n`!sustur-kaldır @üye` - susturmayı kaldırır",
+        inline=False)
+    embed.add_field(
+        name="🤖 Otomod & Karşılama",
+        value="`!otomod aç/kapat` - küfür ve link engelleme\n`!otomod-durum` - durumu gösterir\n"
+              "`!karsilama aç/kapat` - hoş geldin mesajları",
+        inline=False)
+    embed.add_field(
+        name="⭐ Seviye",
+        value="`!seviye [@üye]` - seviyeni gösterir\n`!sıralama` - en iyi 5 üye",
+        inline=False)
+    embed.add_field(
+        name="🎭 Rol",
+        value="`!rol-panel` - tepkiyle rol alma paneli",
+        inline=False)
+    embed.add_field(
+        name="🔧 Diğer",
+        value="`!ping` - bot çalışıyor mu\n`!kur <sunucu id>` - kanal kopyalama (yönetici)",
+        inline=False)
+    await ctx.send(embed=embed)
+
+
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CommandNotFound):
+        return
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.send("Bu komutu kullanmak için yetkin yok.")
+    elif isinstance(error, commands.MissingRequiredArgument):
+        await ctx.send(f"Eksik bilgi: `{error.param.name}` gerekli. Yardım için `!yardım` yaz.")
+    elif isinstance(error, (commands.BadArgument, commands.MemberNotFound)):
+        await ctx.send("Üye bulunamadı, @ ile etiketlediğinden emin ol.")
+    elif isinstance(error, commands.CheckFailure):
+        await ctx.send("Bu komutu kullanamazsın.")
+    else:
+        await ctx.send(f"Bir hata oldu: {error}")
 
 
 bot.run(os.environ["DISCORD_TOKEN"])
