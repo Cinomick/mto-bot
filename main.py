@@ -370,6 +370,7 @@ def _map_overwrites(source_channel, target_guild):
 
     Uye bazli izinler sunucular arasi tasinamaz, atlanir.
     @everyone rolu isimle eslesir (her sunucuda var).
+    !kur once rolleri kopyaladigi icin yeni olusturulan roller de burada bulunur.
     """
     overwrites = {}
     for target, overwrite in source_channel.overwrites.items():
@@ -381,17 +382,73 @@ def _map_overwrites(source_channel, target_guild):
     return overwrites
 
 
+async def _rolleri_kopyala(kaynak, hedef):
+    """Kaynak sunucudaki rolleri hedef sunucuya kopyalar.
+
+    @everyone ve yonetilen (bot / entegrasyon) roller atlanir.
+    Hedefte ayni isimde rol varsa yeniden olusturmak yerine o rol kullanilir.
+    Rol olusturma basarisiz olursa (or. botun hiyerarsisi yetmiyor) o rol
+    atlanir, komut devam eder. Uyeler kopyalanmaz, sadece roller.
+    Donus: (kopyalanan_sayisi, atlanan_sayisi)
+    """
+    kopyalanan = 0
+    atlanan = 0
+    siralanacak = []  # (hedef_rol, kaynak_sira)
+    roller = sorted(
+        (r for r in kaynak.roles
+         if r != kaynak.default_role and not r.managed),
+        key=lambda r: r.position,  # en alttan en uste
+    )
+    for rol in roller:
+        mevcut = discord.utils.get(hedef.roles, name=rol.name)
+        if mevcut is not None:
+            kopyalanan += 1
+            siralanacak.append((mevcut, rol.position))
+            continue
+        try:
+            yeni = await hedef.create_role(
+                name=rol.name,
+                colour=rol.colour,
+                permissions=rol.permissions,
+                hoist=rol.hoist,
+                mentionable=rol.mentionable,
+                reason=f"'{kaynak.name}' sunucusundan kopyalandi (!kur)",
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            atlanan += 1
+            continue
+        kopyalanan += 1
+        siralanacak.append((yeni, rol.position))
+        await asyncio.sleep(0.3)
+    # Sira: kaynak sunucudaki sirayi koru
+    if siralanacak:
+        try:
+            await hedef.edit_role_positions(
+                positions={rol: sira for rol, sira in siralanacak})
+        except (discord.Forbidden, discord.HTTPException):
+            # Toplu siralama olmazsa tek tek dene (ustten alta)
+            for rol, sira in sorted(siralanacak, key=lambda t: t[1], reverse=True):
+                try:
+                    await rol.edit(position=sira)
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+                await asyncio.sleep(0.2)
+    return kopyalanan, atlanan
+
+
 @bot.command(name="kur")
 @commands.has_permissions(administrator=True)
 async def kur(ctx, kaynak_sunucu_id: int = None):
-    """Kaynak sunucunun (or. TEAF) kategori ve kanallarini bu sunucuya kopyalar.
+    """Kaynak sunucunun (or. TEAF) rollerini, kategori ve kanallarini bu sunucuya kopyalar.
 
     Kullanim: !kur <kaynak_sunucu_id>
     Ornek:    !kur 123456789012345678
 
     Botun kaynak sunucuda da uye olmasi gerekir, yoksa kaynak sunucuyu
-    Discord API'sinden okuyamaz. Hedef sunucuda "Kanallari Yonet" izni gerekir.
-    Mevcut kanallar silinmez, kopyalar yanlarina eklenir.
+    Discord API'sinden okuyamaz. Hedef sunucuda "Kanallari Yonet" ve
+    "Rolleri Yonet" izni gerekir. Mevcut kanallar ve roller silinmez;
+    ayni isimde rol varsa yeniden olusturmak yerine o rol kullanilir.
+    Uyeler kopyalanmaz, sadece roller.
     """
     if ctx.guild is None:
         await ctx.send("Bu komut sadece sunucuda kullanilir.")
@@ -431,7 +488,15 @@ async def kur(ctx, kaynak_sunucu_id: int = None):
         await ctx.send("Kaynak ve hedef sunucu ayni, kopyalanacak bir sey yok.")
         return
 
-    await ctx.send(f"'{kaynak.name}' sunucusundaki kategori ve kanallar kopyalaniyor, bekle...")
+    await ctx.send(f"'{kaynak.name}' sunucusundaki rol, kategori ve kanallar kopyalaniyor, bekle...")
+
+    # 0) Roller (once yapilir ki kanal izinleri yeni rolleri bulabilsin)
+    if not kaynak.roles:
+        await ctx.send("Kaynak sunucunun rolleri okunamadi, roller atlaniyor.")
+        rol_kopya = 0
+        rol_atlanan = 0
+    else:
+        rol_kopya, rol_atlanan = await _rolleri_kopyala(kaynak, hedef)
 
     kategori_haritasi = {}  # kaynak kategori id -> hedef kategori
     olusturulan_kategori = 0
@@ -518,8 +583,9 @@ async def kur(ctx, kaynak_sunucu_id: int = None):
         await asyncio.sleep(0.3)
 
     await ctx.send(
-        f"Tamamlandi: {olusturulan_kategori} kategori ve {olusturulan_kanal} kanal "
+        f"Tamamlandi: {rol_kopya} rol, {olusturulan_kategori} kategori ve {olusturulan_kanal} kanal "
         f"'{kaynak.name}' sunucusundan kopyalandi."
+        + (f" {rol_atlanan} rol atlandi." if rol_atlanan else "")
         + (f" {atlanan} kanal atlandi." if atlanan else "")
     )
 
@@ -1244,7 +1310,7 @@ async def yardim(ctx):
         inline=False)
     embed.add_field(
         name="🔧 Diğer",
-        value="`!ping` - bot çalışıyor mu\n`!kur <sunucu id>` - kanal kopyalama (yönetici)",
+        value="`!ping` - bot çalışıyor mu\n`!kur <sunucu id>` - rol, kategori ve kanal kopyalama (yönetici)",
         inline=False)
     await ctx.send(embed=embed)
 
