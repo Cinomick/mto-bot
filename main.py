@@ -438,155 +438,104 @@ async def _rolleri_kopyala(kaynak, hedef):
 
 @bot.command(name="kur")
 @commands.has_permissions(administrator=True)
-async def kur(ctx, kaynak_sunucu_id: int = None):
-    """Kaynak sunucunun (or. TEAF) rollerini, kategori ve kanallarini bu sunucuya kopyalar.
+async def kur(ctx, sablon: str = None):
+    """Hazir sunucu sablonu kurar, baska sunucudan kopyalama yapmaz.
 
-    Kullanim: !kur <kaynak_sunucu_id>
-    Ornek:    !kur 123456789012345678
-
-    Botun kaynak sunucuda da uye olmasi gerekir, yoksa kaynak sunucuyu
-    Discord API'sinden okuyamaz. Hedef sunucuda "Kanallari Yonet" ve
-    "Rolleri Yonet" izni gerekir. Mevcut kanallar ve roller silinmez;
-    ayni isimde rol varsa yeniden olusturmak yerine o rol kullanilir.
-    Uyeler kopyalanmaz, sadece roller.
+    Kullanim: !kur turkce  /  !kur ingilizce
+    Turkce sablon: Turkce kategori, kanal ve rol isimleriyle sunucu duzeni kurar.
+    Ingilizce sablon: Ayni duzenin Ingilizce isimli halini kurar.
+    Mevcut kanal ve roller silinmez, ayni isimde olanlar tekrar olusturulmaz.
     """
     if ctx.guild is None:
         await ctx.send("Bu komut sadece sunucuda kullanilir.")
         return
-    if kaynak_sunucu_id is None:
-        await ctx.send("Kullanim: `!kur <kaynak_sunucu_id>`\nOrnek: `!kur 123456789012345678`")
+    if sablon is None:
+        await ctx.send("Kullanim: `!kur turkce` veya `!kur ingilizce`")
         return
-
-    hedef = ctx.guild
-
-    # Kaynak sunucu: once cache'te ara, yoksa API'den cek
-    kaynak = bot.get_guild(kaynak_sunucu_id)
-    if kaynak is None:
-        try:
-            kaynak = await bot.fetch_guild(kaynak_sunucu_id)
-        except discord.NotFound:
-            await ctx.send("Kaynak sunucu bulunamadi. ID'yi kontrol et.")
-            return
-        except discord.Forbidden:
-            await ctx.send("Bot kaynak sunucuda uye degil, o sunucuyu okuyamaz. Once botu kaynak sunucuya ekle.")
-            return
-        except discord.HTTPException as e:
-            await ctx.send(f"Kaynak sunucu okunamadi: {e}")
-            return
-
-    # fetch_guild sadece ozet doner; kanal listesi icin tam guild gerekir
-    if not kaynak.channels:
-        try:
-            kaynak = await bot.fetch_guild(kaynak_sunucu_id)
-        except discord.HTTPException:
-            pass
-    if not kaynak.channels:
-        await ctx.send("Kaynak sunucunun kanallari okunamadi. Botun kaynak sunucuda uye oldugundan emin ol.")
-        return
-
-    if kaynak.id == hedef.id:
-        await ctx.send("Kaynak ve hedef sunucu ayni, kopyalanacak bir sey yok.")
-        return
-
-    await ctx.send(f"'{kaynak.name}' sunucusundaki rol, kategori ve kanallar kopyalaniyor, bekle...")
-
-    # 0) Roller (once yapilir ki kanal izinleri yeni rolleri bulabilsin)
-    if not kaynak.roles:
-        await ctx.send("Kaynak sunucunun rolleri okunamadi, roller atlaniyor.")
-        rol_kopya = 0
-        rol_atlanan = 0
+    sablon = _tr_lower(sablon.strip())
+    if sablon in ("turkce", "türkçe", "tr"):
+        sablon_adi = "turkce"
+    elif sablon in ("ingilizce", "english", "en"):
+        sablon_adi = "ingilizce"
     else:
-        rol_kopya, rol_atlanan = await _rolleri_kopyala(kaynak, hedef)
+        await ctx.send("Sadece iki sablon var: `!kur turkce` veya `!kur ingilizce`")
+        return
 
-    kategori_haritasi = {}  # kaynak kategori id -> hedef kategori
-    olusturulan_kategori = 0
-    olusturulan_kanal = 0
-    atlanan = 0
+    sablonlar = {
+        "turkce": {
+            "roller": ["Üye", "Moderatör", "Yönetici"],
+            "kategoriler": [
+                ("📋 BİLGİ", ["hoş-geldin", "kurallar", "duyurular"]),
+                ("💬 SOHBET", ["genel", "sohbet", "medya", "bot-komutları"]),
+                ("🎮 OYUN", ["oyun-sohbet", "kelime-türetmece", "sayı-saymaca", "sayı-tahmin", "boom"]),
+                ("🔊 SES", []),
+                ("🎟️ DESTEK", ["destek-sistemi"]),
+            ],
+            "ses": [("🔊 SES", ["Sohbet-1", "Sohbet-2", "Müzik", "Oyun"])],
+        },
+        "ingilizce": {
+            "roller": ["Member", "Moderator", "Admin"],
+            "kategoriler": [
+                ("📋 INFORMATION", ["welcome", "rules", "announcements"]),
+                ("💬 CHAT", ["general", "chat", "media", "bot-commands"]),
+                ("🎮 GAMES", ["game-chat", "word-chain", "counting", "guess-the-number", "boom"]),
+                ("🔊 VOICE", []),
+                ("🎟️ SUPPORT", ["support-system"]),
+            ],
+            "ses": [("🔊 VOICE", ["Lounge-1", "Lounge-2", "Music", "Gaming"])],
+        },
+    }
+    secilen = sablonlar[sablon_adi]
+    hedef = ctx.guild
+    await ctx.send(f"'{sablon_adi}' sablonu kuruluyor, bekle...")
 
-    # 1) Kategoriler (sirali)
-    kategoriler = sorted(
-        (c for c in kaynak.channels if isinstance(c, discord.CategoryChannel)),
-        key=lambda c: c.position,
-    )
-    for kategori in kategoriler:
-        try:
-            yeni = await hedef.create_category(
-                name=kategori.name,
-                overwrites=_map_overwrites(kategori, hedef),
-                position=kategori.position,
-            )
-            kategori_haritasi[kategori.id] = yeni
-            olusturulan_kategori += 1
-        except discord.Forbidden:
-            await ctx.send("Kanallari Yonet iznim yok, kanallari olusturamiyorum.")
-            return
-        except discord.HTTPException:
-            atlanan += 1
-        await asyncio.sleep(0.3)
+    rol_sayisi = 0
+    for rol_adi in secilen["roller"]:
+        if discord.utils.get(hedef.roles, name=rol_adi) is None:
+            try:
+                await hedef.create_role(name=rol_adi, reason=f"'{sablon_adi}' sablonu (!kur)")
+                rol_sayisi += 1
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+            await asyncio.sleep(0.3)
 
-    # 2) Kategorisiz + kategorili kanallar (sirali)
-    kanallar = sorted(
-        (c for c in kaynak.channels if not isinstance(c, discord.CategoryChannel)),
-        key=lambda c: (c.category.position if c.category else -1, c.position),
-    )
-    for kanal in kanallar:
-        hedef_kategori = kategori_haritasi.get(kanal.category.id) if kanal.category else None
-        overwrites = _map_overwrites(kanal, hedef)
-        try:
-            if isinstance(kanal, discord.TextChannel):
-                await hedef.create_text_channel(
-                    name=kanal.name,
-                    category=hedef_kategori,
-                    topic=kanal.topic,
-                    slowmode_delay=kanal.slowmode_delay,
-                    nsfw=kanal.is_nsfw(),
-                    overwrites=overwrites,
-                    position=kanal.position,
-                )
-            elif isinstance(kanal, discord.VoiceChannel):
-                await hedef.create_voice_channel(
-                    name=kanal.name,
-                    category=hedef_kategori,
-                    bitrate=kanal.bitrate,
-                    user_limit=kanal.user_limit,
-                    overwrites=overwrites,
-                    position=kanal.position,
-                )
-            elif isinstance(kanal, discord.ForumChannel):
-                await hedef.create_forum_channel(
-                    name=kanal.name,
-                    category=hedef_kategori,
-                    topic=kanal.topic,
-                    slowmode_delay=kanal.slowmode_delay,
-                    nsfw=kanal.is_nsfw(),
-                    overwrites=overwrites,
-                    position=kanal.position,
-                )
-            elif isinstance(kanal, discord.StageChannel):
-                await hedef.create_stage_channel(
-                    name=kanal.name,
-                    category=hedef_kategori,
-                    bitrate=kanal.bitrate,
-                    user_limit=kanal.user_limit,
-                    overwrites=overwrites,
-                    position=kanal.position,
-                )
-            else:
-                atlanan += 1
-                continue
-            olusturulan_kanal += 1
-        except discord.Forbidden:
-            await ctx.send("Kanallari Yonet iznim yok, kanallari olusturamiyorum.")
-            return
-        except discord.HTTPException:
-            atlanan += 1
-        await asyncio.sleep(0.3)
+    kategori_sayisi = 0
+    kanal_sayisi = 0
+    for kategori_adi, kanallar in secilen["kategoriler"]:
+        kategori = discord.utils.get(hedef.categories, name=kategori_adi)
+        if kategori is None:
+            try:
+                kategori = await hedef.create_category(name=kategori_adi)
+                kategori_sayisi += 1
+            except (discord.Forbidden, discord.HTTPException):
+                await ctx.send("Kanallari Yonet iznim yok, kanallari olusturamiyorum.")
+                return
+            await asyncio.sleep(0.3)
+        for kanal_adi in kanallar:
+            if discord.utils.get(hedef.text_channels, name=kanal_adi) is None:
+                try:
+                    await hedef.create_text_channel(name=kanal_adi, category=kategori)
+                    kanal_sayisi += 1
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+                await asyncio.sleep(0.3)
+    for kategori_adi, kanallar in secilen["ses"]:
+        kategori = discord.utils.get(hedef.categories, name=kategori_adi)
+        if kategori is None:
+            continue
+        for kanal_adi in kanallar:
+            if discord.utils.get(hedef.voice_channels, name=kanal_adi) is None:
+                try:
+                    await hedef.create_voice_channel(name=kanal_adi, category=kategori)
+                    kanal_sayisi += 1
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+                await asyncio.sleep(0.3)
 
     await ctx.send(
-        f"Tamamlandi: {rol_kopya} rol, {olusturulan_kategori} kategori ve {olusturulan_kanal} kanal "
-        f"'{kaynak.name}' sunucusundan kopyalandi."
-        + (f" {rol_atlanan} rol atlandi." if rol_atlanan else "")
-        + (f" {atlanan} kanal atlandi." if atlanan else "")
+        f"Tamamlandi: '{sablon_adi}' sablonu kuruldu, {rol_sayisi} rol, "
+        f"{kategori_sayisi} kategori ve {kanal_sayisi} kanal olusturuldu. "
+        "Ayni isimde olanlar tekrar olusturulmadi."
     )
 
 
@@ -595,7 +544,7 @@ async def kur_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
         await ctx.send("Bu komutu sadece yonetici kullanabilir.")
     elif isinstance(error, commands.BadArgument):
-        await ctx.send("Sunucu ID'si sayi olmali. Ornek: `!kur 123456789012345678`")
+        await ctx.send("Kullanim: `!kur turkce` veya `!kur ingilizce`")
     else:
         await ctx.send(f"Bir hata oldu: {error}")
 
@@ -1310,7 +1259,7 @@ async def yardim(ctx):
         inline=False)
     embed.add_field(
         name="🔧 Diğer",
-        value="`!ping` - bot çalışıyor mu\n`!kur <sunucu id>` - rol, kategori ve kanal kopyalama (yönetici)",
+        value="`!ping` - bot çalışıyor mu\n`!kur turkce` / `!kur ingilizce` - hazır Türkçe veya İngilizce sunucu düzeni kurar (yönetici)",
         inline=False)
     await ctx.send(embed=embed)
 
