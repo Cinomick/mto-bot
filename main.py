@@ -437,7 +437,6 @@ async def _rolleri_kopyala(kaynak, hedef):
 
 
 @bot.command(name="kur")
-@commands.has_permissions(administrator=True)
 async def kur(ctx, sablon: str = None):
     """Hazir sunucu sablonu kurar, baska sunucudan kopyalama yapmaz.
 
@@ -448,6 +447,9 @@ async def kur(ctx, sablon: str = None):
     """
     if ctx.guild is None:
         await ctx.send("Bu komut sadece sunucuda kullanilir.")
+        return
+    if ctx.author.id != ctx.guild.owner_id:
+        await ctx.send("Bu komutu sadece sunucu kurucusu kullanabilir.")
         return
     if sablon is None:
         await ctx.send("Kullanim: `!kur turkce` veya `!kur ingilizce`")
